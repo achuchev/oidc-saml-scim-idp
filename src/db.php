@@ -1777,13 +1777,22 @@ function audit_log_prune(PDO $pdo, string $providerId, string $class): void
     ]);
 }
 
-function audit_log_list(string $storePath, string $providerId, int $limit = 100): array
+/**
+ * SSO audit rows of provider $providerId. Without $sinceId the newest $limit rows, newest
+ * first. With $sinceId the oldest $limit rows whose id is greater, oldest first, so a collector
+ * can page forward by passing the last id it received and never skips a row.
+ */
+function audit_log_list(string $storePath, string $providerId, int $limit = 100, ?int $sinceId = null): array
 {
     $pdo = storage_db($storePath);
-    $stmt = $pdo->prepare(
-        "SELECT id, created_at, protocol, event_type, app_name, username, amr_json, status, details_json " .
-            "FROM sso_audit_logs WHERE provider_id = :pid ORDER BY id DESC LIMIT :lim"
-    );
+    $columns = "SELECT id, created_at, protocol, event_type, app_name, username, amr_json, status, details_json " .
+        "FROM sso_audit_logs WHERE provider_id = :pid ";
+    if ($sinceId !== null) {
+        $stmt = $pdo->prepare($columns . "AND id > :since ORDER BY id ASC LIMIT :lim");
+        $stmt->bindValue(":since", max(0, $sinceId), PDO::PARAM_INT);
+    } else {
+        $stmt = $pdo->prepare($columns . "ORDER BY id DESC LIMIT :lim");
+    }
     $stmt->bindValue(":pid", $providerId, PDO::PARAM_STR);
     $stmt->bindValue(":lim", max(1, min(500, $limit)), PDO::PARAM_INT);
     $stmt->execute();

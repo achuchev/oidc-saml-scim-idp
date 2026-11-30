@@ -2777,6 +2777,7 @@
                     "Audit Logs & Workload JWTs"
                 ],
                 "summary": "List Provider SSO Audit Logs",
+                "description": "The provider's sign-in and provisioning events: portal sign-ins, OIDC authorizations and code exchanges, SAML assertions, failed passwords and passkeys, group and policy denials, refresh token reuse, logouts, passkey enrollment, and SCIM changes and outbound syncs. Needs read access to the provider (a console session, or an Admin API client whose scope includes it).\n\nRetention per provider: failures anyone can cause without signing in (`password_login_failed`, `touchid_failed`, `unknown_sp_issuer`, and SAML status responses of unknown sessions) keep only the newest 250, and at most 30 of them per client address are recorded every 5 minutes. All other events keep the newest 5000, for at most 180 days. The log of a deleted provider is no longer returned.\n\nCollecting the log (for example into a SIEM): pass `since_id=0` first, then the largest `id` received. With `since_id` the entries come oldest first and only those with a greater `id`, so no entry is skipped; an empty `logs` array means there is nothing new. Ids are shared by all providers, so they have gaps. Poll often enough that retention does not remove entries before they are read. Reading the log is not itself recorded.",
                 "parameters": [
                     {
                         "$ref": "#/components/parameters/ProviderIdOrSlug"
@@ -2788,13 +2789,42 @@
                         "schema": {
                             "type": "integer",
                             "default": 100,
+                            "minimum": 1,
                             "maximum": 500
                         }
+                    },
+                    {
+                        "name": "since_id",
+                        "in": "query",
+                        "required": false,
+                        "schema": {
+                            "type": "integer",
+                            "minimum": 0
+                        },
+                        "description": "Return the entries with a greater `id`, oldest first (at most `limit`). Without it, the newest entries come first. Anything but digits is rejected with `400`."
                     }
                 ],
                 "responses": {
                     "200": {
-                        "description": "Audit log events"
+                        "description": "Audit entries: newest first, or oldest first with `since_id`",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "logs": {
+                                            "type": "array",
+                                            "items": {
+                                                "$ref": "#/components/schemas/SsoAuditLogEntry"
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "400": {
+                        "$ref": "#/components/responses/BadRequest"
                     }
                 }
             }
@@ -3834,6 +3864,56 @@
                             "untrusted"
                         ],
                         "description": "Retention class (see `GET /api/admin-audit-logs`)"
+                    }
+                }
+            },
+            "SsoAuditLogEntry": {
+                "type": "object",
+                "properties": {
+                    "id": {
+                        "type": "integer"
+                    },
+                    "created_at": {
+                        "type": "string",
+                        "format": "date-time"
+                    },
+                    "protocol": {
+                        "type": "string",
+                        "example": "oidc",
+                        "description": "`oidc`, `saml`, `portal`, `webauthn` or `scim`"
+                    },
+                    "event_type": {
+                        "type": "string",
+                        "example": "authorize_success",
+                        "description": "For example `portal_login`, `authorize_success`, `token_exchange`, `sso_assertion_issued`, `sso_assertion_failed`, `password_login_failed`, `touchid_failed`, `access_denied_group`, `access_denied_policy`, `refresh_token_reuse`, `refresh_denied`, `sso_logout`, `webauthn_enrolled`, `webauthn_clone_suspected`, `scim_user_created`"
+                    },
+                    "app_name": {
+                        "type": "string",
+                        "description": "The OIDC client or SAML application, or the SCIM actor or connector; may be empty"
+                    },
+                    "username": {
+                        "type": "string",
+                        "description": "May be empty, for example for failures before a user is known"
+                    },
+                    "amr": {
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        },
+                        "description": "Authentication methods of the sign-in, such as `pwd` or `hwk`"
+                    },
+                    "status": {
+                        "type": "string",
+                        "enum": [
+                            "success",
+                            "error",
+                            "failed"
+                        ],
+                        "description": "`failed` only for `scim_outbound_sync`"
+                    },
+                    "details": {
+                        "type": "object",
+                        "description": "Event-specific values, such as `client_id`, `client_ip` or `reason`"
                     }
                 }
             },

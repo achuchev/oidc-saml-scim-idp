@@ -301,6 +301,22 @@ function api_owner_provider_rows(string $storePath, string $owner): array
 }
 
 /**
+ * The since_id query parameter of the audit log endpoints: null when absent, its value when
+ * it is 1 to 18 digits, and 400 for anything else.
+ */
+function api_since_id_param(): ?int
+{
+    if (!isset($_GET["since_id"])) {
+        return null;
+    }
+    $raw = $_GET["since_id"];
+    if (!is_string($raw) || preg_match('/^\d{1,18}$/D', $raw) !== 1) {
+        json_response(400, ["error" => "since_id must be a non-negative integer (the id of the last entry received)"]);
+    }
+    return (int) $raw;
+}
+
+/**
  * Resolves one of the caller's providers by UUID or idpId (auth_resolve_provider_or_fail():
  * 404 when unknown, 403 when out of scope) and returns it freshly loaded with its keys.
  * Only this owner's provider rows are read, never every tenant's keys (S10-07).
@@ -1386,16 +1402,8 @@ function handle_api_routes(
         $lim = isset($_GET["limit"]) && is_string($_GET["limit"])
             ? max(1, min(500, (int) $_GET["limit"]))
             : 100;
-        $sinceId = null;
-        if (isset($_GET["since_id"])) {
-            $rawSince = $_GET["since_id"];
-            if (!is_string($rawSince) || preg_match('/^\d{1,18}$/D', $rawSince) !== 1) {
-                json_response(400, ["error" => "since_id must be a non-negative integer (the id of the last entry received)"]);
-            }
-            $sinceId = (int) $rawSince;
-        }
         json_response(200, [
-            "logs" => admin_audit_list($PROVIDERS_FILE, $owner, $lim, $sinceId),
+            "logs" => admin_audit_list($PROVIDERS_FILE, $owner, $lim, api_since_id_param()),
         ]);
     }
 
@@ -3738,7 +3746,8 @@ function handle_api_routes(
             "logs" => audit_log_list(
                 $PROVIDERS_FILE,
                 $prov["id"],
-                $lim
+                $lim,
+                api_since_id_param()
             ),
         ]);
     }
