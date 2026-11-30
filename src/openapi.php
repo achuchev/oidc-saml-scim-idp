@@ -20,8 +20,23 @@ function build_openapi_spec(string $baseUrl): array
     $sessionCookie = str_starts_with($serverUrl, "http://") ? "IDPSESSID" : "__Host-IDPSESSID";
     // Why the IP allowlist refuses a request: IP_ALLOWLIST_REASONS in src/ip_allowlist.php, written
     // out here because openapi.json is generated from this file alone. Keep the two lists equal.
-    $ipAllowlistReasons = ["not_listed", "bad_forwarded_for", "unknown_address", "config_error", "check_failed"];
-    $ipAllowlistReasonText = "`not_listed`: the address is outside every range; `bad_forwarded_for`: a trusted proxy sent a malformed X-Forwarded-For header (or more than 32 hops or 4096 bytes); `unknown_address`: the connection's address (REMOTE_ADDR) is not an IP address; `config_error`: no entry is usable, or config.php sets `ip_allowlist` but does not load; `check_failed`: the check itself failed";
+    $ipAllowlistReasons = [
+        "not_listed", "bad_forwarded_for", "unknown_address", "config_error", "check_failed",
+        "console_not_listed", "console_config_error",
+    ];
+    $ipAllowlistReasonText = "`not_listed`: the address is outside every range; `bad_forwarded_for`: a trusted proxy sent a malformed X-Forwarded-For header (or more than 32 hops or 4096 bytes); `unknown_address`: the connection's address (REMOTE_ADDR) is not an IP address; `config_error`: no entry is usable, or config.php sets `ip_allowlist` but does not load; `check_failed`: the check itself failed; `console_not_listed`: a console request (the console page, sign-in or a console-session call) from an address outside `console_ip_allowlist`, or whose address cannot be determined; `console_config_error`: `console_ip_allowlist` has no usable entry, or config.php sets it but does not load";
+    // One usable entry of ip_allowlist or console_ip_allowlist in the status document.
+    $ipAllowlistRangeItem = [
+        "type" => "object",
+        "properties" => [
+            "label" => ["type" => "string", "example" => "Office", "description" => "Name given in config.php; empty when none"],
+            "entry" => ["type" => "string", "example" => "203.0.113.0/24", "description" => "The entry as written"],
+            "cidr" => ["type" => "string", "example" => "203.0.113.0/24", "description" => "The block it matches, in canonical form"],
+            "family" => ["type" => "integer", "enum" => [4, 6]],
+            "prefix" => ["type" => "integer", "example" => 24],
+            "notes" => ["type" => "array", "items" => ["type" => "string"], "description" => "For example that host bits were set, or that the block matches every address"],
+        ],
+    ];
 
     return [
         "openapi" => "3.1.0",
@@ -37,10 +52,10 @@ function build_openapi_spec(string $baseUrl): array
                 "2. **API Key Header**: `X-API-Key: idp_adm_...`\n" .
                 "3. **HTTP Basic Auth**: `Authorization: Basic base64(client_id:client_secret)`\n" .
                 "4. **OAuth 2.0 Client Credentials**: Exchange `client_id` + `client_secret` at `POST /api/oauth2/token` (`grant_type=client_credentials`) for a short-lived `idp_at_...` Bearer token.\n\n" .
-                "An Admin API Client (and its access tokens) stops working as soon as its owner is removed from the administrator list (`users.txt`). The former per-administrator legacy API key (`Authorization: ApiKey <key>` at `POST /api/token`) is retired: it is no longer returned by the console and is accepted only while the operator sets `OIDC_LEGACY_ADMIN_API_KEY=1` (`legacy_admin_api_key` in config.php).\n\n" .
+                "An Admin API Client (and its access tokens) stops working as soon as its owner is removed from the administrator list (`users.txt`). A client with `allowed_ips` authenticates only from those addresses: from any other address its credentials get the same `401` as invalid ones, and the attempt is recorded in the owner's administrator audit log (`admin_client.source_denied`). The former per-administrator legacy API key (`Authorization: ApiKey <key>` at `POST /api/token`) is retired: it is no longer returned by the console and is accepted only while the operator sets `OIDC_LEGACY_ADMIN_API_KEY=1` (`legacy_admin_api_key` in config.php).\n\n" .
                 "Credentials are verified before any rate limit applies, and only failures are counted, per client address: after 12 failed credential checks within 5 minutes (10 at `POST /api/oauth2/token`), further failures from that address get `429` for 5 minutes. A valid credential is never refused by this limit. A request with a console session and an `Authorization` header that is not an Admin API client credential (for example the Basic credentials of an authentication gate in front of the console) is authenticated by its session.\n\n" .
                 "### Console Sessions and SCIM Credentials\n" .
-                "The Admin Console authenticates with its session cookie (`ConsoleSession`); state-changing requests made with the cookie also need the `X-CSRF-Token` header (`ConsoleCsrfToken`, the `csrfToken` value from `/api/me`). Managing Admin API Clients, reading the administrator audit log, and the IP allowlist status and blocked-request log accept **only** a console session: API clients get `403`. The hosted SCIM 2.0 server (`/{idpId}/scim/v2`) accepts a SCIM token (`idp_scim_...`) or an Admin API Client token (`idp_adm_...` / `idp_at_...`) that can access the provider and has `user_scope` `read` (`write` for changes), sent as `Authorization: Bearer` or `X-API-Key`; HTTP Basic and `Authorization: ApiKey` are not accepted there.\n\n" .
+                "The Admin Console authenticates with its session cookie (`ConsoleSession`); state-changing requests made with the cookie also need the `X-CSRF-Token` header (`ConsoleCsrfToken`, the `csrfToken` value from `/api/me`). Managing Admin API Clients and the IP allowlist status and blocked-request log accept **only** a console session: API clients get `403`. The administrator audit log (`GET /api/admin-audit-logs`) accepts a console session or an Admin API client that an administrator granted `can_read_admin_audit`. The hosted SCIM 2.0 server (`/{idpId}/scim/v2`) accepts a SCIM token (`idp_scim_...`) or an Admin API Client token (`idp_adm_...` / `idp_at_...`) that can access the provider and has `user_scope` `read` (`write` for changes), sent as `Authorization: Bearer` or `X-API-Key`; HTTP Basic and `Authorization: ApiKey` are not accepted there.\n\n" .
                 "### Provider-Level Scoping\n" .
                 "Each Admin API Client can be restricted to **one or more specific providers** (`provider_scope: \"selected\"`, `allowed_provider_ids: [...]`) or granted access to **all providers** (`provider_scope: \"all\"`), with independent read/write controls and optional `can_create_providers` auto-granting.\n\n" .
                 "### Directory Access and Capabilities\n" .
@@ -551,15 +566,23 @@ function build_openapi_spec(string $baseUrl): array
                 "get" => [
                     "tags" => ["Audit Logs & Workload JWTs"],
                     "summary" => "List Administrator Audit Log",
-                    "description" => "Console session only. The newest administrative events of the signed-in administrator: console logins (including failed attempts with this username), Admin API client changes and secret rotations, `/api/token` mints (jti, sub, aud, exp, kid and extra claim names), provider, key, certificate, client, application, user, group, SCIM token and connector changes. Each entry names the actor (session administrator, API client or legacy key owner), source IP and user agent. Secrets are never recorded. Entries survive the deletion of the provider they concern.\n\n" .
-                        "Retention by `audit_class`: `security` entries (every change, sign-in, mint and alert) are kept for 365 days; beyond the newest 20000 of an administrator only entries older than 90 days are removed, so no actor can push its own recent actions out of the log. `routine` entries (`admin_client.token_issued`, one per client credentials exchange) keep the newest 2000 per administrator, and `untrusted` entries (unauthenticated failures, such as failed sign-ins with this username) the newest 500 per administrator; both expire after 90 days and never remove entries of another class.",
-                    "security" => [["ConsoleSession" => []]],
+                    "description" => "A console session reads the signed-in administrator's log; an Admin API client needs `can_read_admin_audit` and reads its owner's log (other clients get `403`). Administrative events: console logins (including failed attempts with this username), Admin API client changes and secret rotations, `/api/token` mints (jti, sub, aud, exp, kid and extra claim names), provider, key, certificate, client, application, user, group, SCIM token and connector changes. Each entry names the actor (session administrator, API client or legacy key owner), source IP and user agent. Secrets are never recorded. Entries survive the deletion of the provider they concern.\n\n" .
+                        "Retention by `audit_class`: `security` entries (every change, sign-in, mint and alert) are kept for 365 days; beyond the newest 20000 of an administrator only entries older than 90 days are removed, so no actor can push its own recent actions out of the log. `routine` entries (`admin_client.token_issued`, one per client credentials exchange) keep the newest 2000 per administrator, and `untrusted` entries (unauthenticated failures, such as failed sign-ins with this username) the newest 500 per administrator; both expire after 90 days and never remove entries of another class.\n\n" .
+                        "Collecting the log (for example into a SIEM): pass `since_id=0` first, then the largest `id` received. With `since_id` the entries come oldest first and only those with a greater `id`, so no entry is skipped; an empty `logs` array means there is nothing new. Reading the log is not itself recorded.",
+                    "security" => [
+                        ["ConsoleSession" => []],
+                        ["BearerToken" => []],
+                        ["ApiKeyHeader" => []],
+                        ["BasicClientCredentials" => []],
+                        ["OAuth2ClientCredentials" => []],
+                    ],
                     "parameters" => [
                         ["name" => "limit", "in" => "query", "required" => false, "schema" => ["type" => "integer", "default" => 100, "minimum" => 1, "maximum" => 500]],
+                        ["name" => "since_id", "in" => "query", "required" => false, "schema" => ["type" => "integer", "minimum" => 0], "description" => "Return the entries with a greater `id`, oldest first (at most `limit`). Without it, the newest entries come first. Anything but digits is rejected with `400`."],
                     ],
                     "responses" => [
                         "200" => [
-                            "description" => "Audit entries, newest first",
+                            "description" => "Audit entries: newest first, or oldest first with `since_id`",
                             "content" => [
                                 "application/json" => [
                                     "schema" => [
@@ -571,7 +594,11 @@ function build_openapi_spec(string $baseUrl): array
                                 ],
                             ],
                         ],
-                        "403" => ['$ref' => "#/components/responses/ConsoleSessionRequired"],
+                        "400" => ['$ref' => "#/components/responses/BadRequest"],
+                        "403" => [
+                            "description" => "An Admin API client without `can_read_admin_audit`",
+                            "content" => ["application/json" => ["schema" => ['$ref' => "#/components/schemas/ErrorResponse"]]],
+                        ],
                     ],
                 ],
             ],
@@ -1438,11 +1465,30 @@ function build_openapi_spec(string $baseUrl): array
                 "get" => [
                     "tags" => ["Audit Logs & Workload JWTs"],
                     "summary" => "List Provider SSO Audit Logs",
+                    "description" => "The provider's sign-in and provisioning events: portal sign-ins, OIDC authorizations and code exchanges, SAML assertions, failed passwords and passkeys, group and policy denials, refresh token reuse, logouts, passkey enrollment, and SCIM changes and outbound syncs. Needs read access to the provider (a console session, or an Admin API client whose scope includes it).\n\n" .
+                        "Retention per provider: failures anyone can cause without signing in (`password_login_failed`, `touchid_failed`, `unknown_sp_issuer`, and SAML status responses of unknown sessions) keep only the newest 250, and at most 30 of them per client address are recorded every 5 minutes. All other events keep the newest 5000, for at most 180 days. The log of a deleted provider is no longer returned.\n\n" .
+                        "Collecting the log (for example into a SIEM): pass `since_id=0` first, then the largest `id` received. With `since_id` the entries come oldest first and only those with a greater `id`, so no entry is skipped; an empty `logs` array means there is nothing new. Ids are shared by all providers, so they have gaps. Poll often enough that retention does not remove entries before they are read. Reading the log is not itself recorded.",
                     "parameters" => [
                         ['$ref' => "#/components/parameters/ProviderIdOrSlug"],
-                        ["name" => "limit", "in" => "query", "required" => false, "schema" => ["type" => "integer", "default" => 100, "maximum" => 500]],
+                        ["name" => "limit", "in" => "query", "required" => false, "schema" => ["type" => "integer", "default" => 100, "minimum" => 1, "maximum" => 500]],
+                        ["name" => "since_id", "in" => "query", "required" => false, "schema" => ["type" => "integer", "minimum" => 0], "description" => "Return the entries with a greater `id`, oldest first (at most `limit`). Without it, the newest entries come first. Anything but digits is rejected with `400`."],
                     ],
-                    "responses" => ["200" => ["description" => "Audit log events"]],
+                    "responses" => [
+                        "200" => [
+                            "description" => "Audit entries: newest first, or oldest first with `since_id`",
+                            "content" => [
+                                "application/json" => [
+                                    "schema" => [
+                                        "type" => "object",
+                                        "properties" => [
+                                            "logs" => ["type" => "array", "items" => ['$ref' => "#/components/schemas/SsoAuditLogEntry"]],
+                                        ],
+                                    ],
+                                ],
+                            ],
+                        ],
+                        "400" => ['$ref' => "#/components/responses/BadRequest"],
+                    ],
                 ],
             ],
             "/api/token" => [
@@ -1807,7 +1853,7 @@ function build_openapi_spec(string $baseUrl): array
                     "type" => "apiKey",
                     "in" => "cookie",
                     "name" => $sessionCookie,
-                    "description" => "Interactive Admin Console session, created by signing in to the console (`__Host-IDPSESSID` over https, `IDPSESSID` over plain http). Browsers send it automatically on same-origin requests; scripts cannot set it. Requests that change state also need `ConsoleCsrfToken`. Required (and the only accepted credential) for Admin API Client management, the administrator audit log, and the IP allowlist status and blocked-request log.",
+                    "description" => "Interactive Admin Console session, created by signing in to the console (`__Host-IDPSESSID` over https, `IDPSESSID` over plain http). Browsers send it automatically on same-origin requests; scripts cannot set it. Requests that change state also need `ConsoleCsrfToken`. Required (and the only accepted credential) for Admin API Client management and the IP allowlist status and blocked-request log. The administrator audit log also accepts Admin API clients with `can_read_admin_audit`.",
                 ],
                 "ConsoleCsrfToken" => [
                     "type" => "apiKey",
@@ -1903,6 +1949,20 @@ function build_openapi_spec(string $baseUrl): array
                         "audit_class" => ["type" => "string", "enum" => ["security", "routine", "untrusted"], "description" => "Retention class (see `GET /api/admin-audit-logs`)"],
                     ],
                 ],
+                "SsoAuditLogEntry" => [
+                    "type" => "object",
+                    "properties" => [
+                        "id" => ["type" => "integer"],
+                        "created_at" => ["type" => "string", "format" => "date-time"],
+                        "protocol" => ["type" => "string", "example" => "oidc", "description" => "`oidc`, `saml`, `portal`, `webauthn` or `scim`"],
+                        "event_type" => ["type" => "string", "example" => "authorize_success", "description" => "For example `portal_login`, `authorize_success`, `token_exchange`, `sso_assertion_issued`, `sso_assertion_failed`, `password_login_failed`, `touchid_failed`, `access_denied_group`, `access_denied_policy`, `refresh_token_reuse`, `refresh_denied`, `sso_logout`, `webauthn_enrolled`, `webauthn_clone_suspected`, `scim_user_created`"],
+                        "app_name" => ["type" => "string", "description" => "The OIDC client or SAML application, or the SCIM actor or connector; may be empty"],
+                        "username" => ["type" => "string", "description" => "May be empty, for example for failures before a user is known"],
+                        "amr" => ["type" => "array", "items" => ["type" => "string"], "description" => "Authentication methods of the sign-in, such as `pwd` or `hwk`"],
+                        "status" => ["type" => "string", "enum" => ["success", "error", "failed"], "description" => "`failed` only for `scim_outbound_sync`"],
+                        "details" => ["type" => "object", "description" => "Event-specific values, such as `client_id`, `client_ip` or `reason`"],
+                    ],
+                ],
                 "IpAllowlistStatus" => [
                     "type" => "object",
                     "description" => "The IP allowlist as the server applies it",
@@ -1915,17 +1975,7 @@ function build_openapi_spec(string $baseUrl): array
                         "ranges" => [
                             "type" => "array",
                             "description" => "The usable entries",
-                            "items" => [
-                                "type" => "object",
-                                "properties" => [
-                                    "label" => ["type" => "string", "example" => "Office", "description" => "Name given in config.php; empty when none"],
-                                    "entry" => ["type" => "string", "example" => "203.0.113.0/24", "description" => "The entry as written"],
-                                    "cidr" => ["type" => "string", "example" => "203.0.113.0/24", "description" => "The block it matches, in canonical form"],
-                                    "family" => ["type" => "integer", "enum" => [4, 6]],
-                                    "prefix" => ["type" => "integer", "example" => 24],
-                                    "notes" => ["type" => "array", "items" => ["type" => "string"], "description" => "For example that host bits were set, or that the block matches every address"],
-                                ],
-                            ],
+                            "items" => $ipAllowlistRangeItem,
                         ],
                         "problems" => ["type" => "array", "items" => ["type" => "string"], "description" => "Entries that are ignored and why, or why every request is refused"],
                         "warnings" => [
@@ -1962,6 +2012,31 @@ function build_openapi_spec(string $baseUrl): array
                         ],
                         "trusted_proxies" => ["type" => "array", "items" => ["type" => "string"], "example" => ["10.0.0.5"], "description" => "The configured `trusted_proxies` entries: X-Forwarded-For is read only from these, and the allowlist ignores entries that cover every address (`/0`)"],
                         "log" => ['$ref' => "#/components/schemas/BlockedRequestsLog"],
+                        "console" => [
+                            "type" => "object",
+                            "description" => "The console allowlist (`console_ip_allowlist` in config.php or `OIDC_CONSOLE_IP_ALLOWLIST`): the console page, sign-in, sign-out and every request answered with a console session (also any `/api` request that presents no Admin API client credential) are limited to these ranges, with the same empty `404` for other addresses (recorded as `console_not_listed`). Requests that present an Admin API client credential are not affected (clients can have their own `allowed_ips`), nor are the public IdP endpoints.",
+                            "properties" => [
+                                "state" => ["type" => "string", "enum" => ["disabled", "active", "deny_all"], "description" => "`disabled`: the console is served wherever `ip_allowlist` allows; `active`: only to addresses inside `ranges`; `deny_all`: to no address"],
+                                "source" => ["type" => "string", "enum" => ["none", "env", "config"]],
+                                "ranges" => ["type" => "array", "items" => $ipAllowlistRangeItem],
+                                "problems" => ["type" => "array", "items" => ["type" => "string"]],
+                                "warnings" => ["type" => "array", "items" => ["type" => "object"], "description" => "Same shape as the top-level `warnings`: the ones about the console ranges and, while `ip_allowlist` is off, about resolving the client address"],
+                                "viewer" => [
+                                    "type" => "object",
+                                    "properties" => [
+                                        "decision" => ["type" => "string", "enum" => ["disabled", "allowed", "refused"]],
+                                        "reason" => ["type" => ["string", "null"], "enum" => ["console_not_listed", "console_config_error", null]],
+                                        "matched" => [
+                                            "type" => ["object", "null"],
+                                            "properties" => [
+                                                "label" => ["type" => "string"],
+                                                "cidr" => ["type" => "string"],
+                                            ],
+                                        ],
+                                    ],
+                                ],
+                            ],
+                        ],
                     ],
                 ],
                 "BlockedRequestsLog" => [
@@ -2039,6 +2114,8 @@ function build_openapi_spec(string $baseUrl): array
                         "provider_permission" => ["type" => "string", "enum" => ["read", "write"]],
                         "user_scope" => ["type" => "string", "enum" => ["none", "read", "write"]],
                         "can_mint_tokens" => ["type" => "boolean", "description" => "May mint JWTs at `POST /api/token`, import private signing keys, and manage OIDC clients that can use the `client_credentials` grant"],
+                        "can_read_admin_audit" => ["type" => "boolean", "description" => "May read its owner's administrator audit log (`GET /api/admin-audit-logs`)"],
+                        "allowed_ips" => ["type" => "array", "items" => ["type" => "string"], "example" => ["203.0.113.0/24", "2001:db8::/48"], "description" => "Normalized CIDR blocks this client may authenticate from; empty means any address. See `AdminApiClientCreateRequest.allowed_ips`."],
                         "status" => ["type" => "string", "enum" => ["active", "revoked"]],
                         "expires_at" => ["type" => ["string", "null"], "format" => "date-time"],
                         "is_expired" => ["type" => "boolean"],
@@ -2062,7 +2139,7 @@ function build_openapi_spec(string $baseUrl): array
                 "AdminApiClientCreateRequest" => [
                     "type" => "object",
                     "required" => ["name"],
-                    "description" => "Unknown values of the enumerated fields, and boolean fields (`can_create_providers`, `can_mint_tokens`) other than `true`/`false` (or `1`/`0`), are rejected with `400`.",
+                    "description" => "Unknown values of the enumerated fields, and boolean fields (`can_create_providers`, `can_mint_tokens`, `can_read_admin_audit`) other than `true`/`false` (or `1`/`0`), are rejected with `400`.",
                     "properties" => [
                         "name" => ["type" => "string", "maxLength" => 120, "example" => "Multi-Provider Config Automation"],
                         "description" => ["type" => "string", "maxLength" => 280, "example" => "Manages staging and QA SAML/OIDC apps"],
@@ -2081,11 +2158,20 @@ function build_openapi_spec(string $baseUrl): array
                         "user_scope" => ["type" => "string", "enum" => ["none", "read", "write"], "default" => "none", "description" => "Access to the shared directory: `/api/users`, `/api/groups`, and SCIM tokens and connectors"],
                         "can_mint_tokens" => ["type" => "boolean", "default" => false, "description" => "Allow minting JWTs at `POST /api/token`, importing private signing keys (`keyMode: \"paste\"`), and creating, changing or rotating the secret of OIDC clients that can use the `client_credentials` grant. Clients created before this capability existed do not have it (unless the operator sets `OIDC_LEGACY_API_CLIENT_TOKEN_MINTING=1`, which lets every client with provider `write` permission do all of this)."],
                         "expires_in" => ["type" => ["string", "null"], "example" => "90d", "description" => "Optional lifetime of at most 365 days (`3600`, `7d`, `30d`, `90d`, `1w`, ...), a future ISO-8601 timestamp, or `never`; anything else is rejected with `400`"],
+                        "can_read_admin_audit" => ["type" => "boolean", "default" => false, "description" => "Allow reading the owner's administrator audit log (`GET /api/admin-audit-logs`): every administrative action of the owner's console sessions and API clients, sign-in attempts with the owner's name, source addresses and user agents. Off by default."],
+                        "allowed_ips" => [
+                            "type" => "array",
+                            "items" => ["type" => "string"],
+                            "maxItems" => 50,
+                            "default" => [],
+                            "example" => ["203.0.113.0/24", "198.51.100.7"],
+                            "description" => "IPv4 and IPv6 addresses or CIDR blocks this client may authenticate from (also accepted as one string separated by spaces or commas). Stored normalized (`198.51.100.7` becomes `198.51.100.7/32`). Empty (the default) means any address. Checked on every request that presents the client's credential, its access tokens included, and at the client credentials exchange; a request from another address gets the same `401` as an invalid credential and is recorded in the owner's administrator audit log as `admin_client.source_denied`. The client address is REMOTE_ADDR, or the `X-Forwarded-For` client when REMOTE_ADDR is one of the operator's `trusted_proxies`. The operator's site-wide `ip_allowlist` applies first. Host names, wildcards and `a-b` ranges are rejected with `400`.",
+                        ],
                     ],
                 ],
                 "AdminApiClientUpdateRequest" => [
                     "type" => "object",
-                    "description" => "Unknown values of the enumerated fields, and boolean fields (`can_create_providers`, `can_mint_tokens`) other than `true`/`false` (or `1`/`0`), are rejected with `400`.",
+                    "description" => "Unknown values of the enumerated fields, and boolean fields (`can_create_providers`, `can_mint_tokens`, `can_read_admin_audit`) other than `true`/`false` (or `1`/`0`), are rejected with `400`.",
                     "properties" => [
                         "name" => ["type" => "string", "maxLength" => 120],
                         "description" => ["type" => "string", "maxLength" => 280],
@@ -2095,6 +2181,8 @@ function build_openapi_spec(string $baseUrl): array
                         "provider_permission" => ["type" => "string", "enum" => ["read", "write"]],
                         "user_scope" => ["type" => "string", "enum" => ["none", "read", "write"]],
                         "can_mint_tokens" => ["type" => "boolean"],
+                        "can_read_admin_audit" => ["type" => "boolean"],
+                        "allowed_ips" => ["type" => "array", "items" => ["type" => "string"], "maxItems" => 50, "description" => "Replaces the list; `[]` allows any address. See `AdminApiClientCreateRequest.allowed_ips`."],
                         "status" => ["type" => "string", "enum" => ["active", "revoked"]],
                         "expires_in" => ["type" => ["string", "null"]],
                     ],
@@ -2241,7 +2329,7 @@ function build_openapi_spec(string $baseUrl): array
                             "type" => "array",
                             "items" => ["type" => "string", "enum" => ["authorization_code", "implicit", "refresh_token", "client_credentials"]],
                             "default" => ["authorization_code", "refresh_token"],
-                            "description" => "Flows the client may use; enforced at /authorize and /token. Public clients cannot have `client_credentials`.",
+                            "description" => "Flows the client may use; enforced at /authorize and /token. `implicit` allows `response_type` `id_token` and `code id_token`; response types with `token` are refused unless the operator sets `OIDC_LEGACY_IMPLICIT_ACCESS_TOKENS=1`. Public clients cannot have `client_credentials`.",
                         ],
                         "auth_policy" => ["type" => "string", "enum" => ["inherit", "flexible", "touchid_only", "mfa"], "description" => "`inherit` uses the provider's `default_auth_policy`"],
                         "login_uri" => ["type" => "string", "format" => "uri", "description" => "Initiate Login URI used by the end-user portal (OIDC Core section 4, third-party-initiated login). Empty means the client is not shown in the portal."],
@@ -2259,12 +2347,12 @@ function build_openapi_spec(string $baseUrl): array
                         "client_id" => ["type" => "string", "description" => "Unique per provider; a duplicate answers `409`"],
                         "client_secret" => ["type" => "string", "minLength" => 32, "maxLength" => 4096, "description" => "Create only; omit to have a strong secret generated"],
                         "is_public" => ["type" => "boolean", "default" => false],
-                        "require_pkce" => ["type" => "boolean", "default" => true],
+                        "require_pkce" => ["type" => "boolean", "default" => true, "description" => "Require a PKCE `code_challenge` on every authorization request that returns a code. Whenever a challenge is sent, `code_challenge_method` must be `S256`: an omitted method means `plain`, which is refused unless the operator sets `OIDC_LEGACY_PKCE_PLAIN=1` (then only for confidential clients without `require_pkce`) or `OIDC_LEGACY_OAUTH_FLOWS=1` (then for every client)."],
                         "grant_types" => [
                             "type" => "array",
                             "items" => ["type" => "string", "enum" => ["authorization_code", "implicit", "refresh_token", "client_credentials"]],
                             "default" => ["authorization_code", "refresh_token"],
-                            "description" => "Enforced at /authorize and /token. Public clients cannot have `client_credentials`.",
+                            "description" => "Enforced at /authorize and /token. `implicit` allows `response_type` `id_token` and `code id_token`; response types with `token` are refused unless the operator sets `OIDC_LEGACY_IMPLICIT_ACCESS_TOKENS=1`. Public clients cannot have `client_credentials`.",
                         ],
                         "auth_policy" => ["type" => "string", "enum" => ["inherit", "flexible", "touchid_only", "mfa"], "default" => "inherit", "description" => "`inherit` (the default) uses the provider's `default_auth_policy`; unknown values are rejected with `400`"],
                         "login_uri" => ["type" => "string", "format" => "uri", "description" => "Initiate Login URI used by the end-user portal (OIDC Core section 4, third-party-initiated login); https required except for loopback unless `allow_insecure_http_endpoints` is set; empty means the client is not shown in the portal."],

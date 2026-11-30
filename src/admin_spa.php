@@ -110,6 +110,8 @@ function admin_spa_csp(string $nonce, array $assets): string
  */
 function render_admin_spa(string $baseUrl = ""): never
 {
+    // Addresses outside console_ip_allowlist get the empty 404 instead of the console.
+    console_ip_allowlist_enforce();
     $basePath = rtrim((string) parse_url($baseUrl, PHP_URL_PATH), "/");
     $assets = admin_spa_script_assets();
     // S14-05: a script without a usable integrity value would run whatever the CDN serves,
@@ -1407,7 +1409,7 @@ function OidcClientDialog({ open, onClose, provider, editingClient, onSaved }) {
               <Typography variant="caption" color={effectiveGrants.length === 0 ? 'error.main' : 'text.secondary'} sx={{ display: 'block' }}>
                 {effectiveGrants.length === 0
                   ? 'Select at least one grant type.'
-                  : 'Implicit / Hybrid allows tokens in the redirect (response_type with token or id_token). Client Credentials is for confidential clients only.'}
+                  : 'Implicit / Hybrid allows an ID token in the redirect (response_type id_token or code id_token); access tokens come only from the token endpoint unless the operator sets legacy_implicit_access_tokens. Client Credentials is for confidential clients only.'}
               </Typography>
             </Paper>
           </Grid>
@@ -3658,6 +3660,10 @@ function AdminApiClientDialog({ open, onClose, providers, editingClient, onSaved
     // Off by default (G1a-02): minting JWTs (/api/token), importing private keys and managing
     // client_credentials clients need it.
     can_mint_tokens: false,
+    // Off by default: reading the owner's administrator audit log (GET /api/admin-audit-logs).
+    can_read_admin_audit: false,
+    // One address or CIDR block per line (or comma separated); empty allows any address.
+    allowed_ips_text: '',
     provider_permission: 'write',
     user_scope: 'none',
     status: 'active',
@@ -3677,6 +3683,8 @@ function AdminApiClientDialog({ open, onClose, providers, editingClient, onSaved
         allowed_provider_ids: [...(editingClient.allowed_provider_ids || [])],
         can_create_providers: !!editingClient.can_create_providers,
         can_mint_tokens: editingClient.can_mint_tokens === true,
+        can_read_admin_audit: editingClient.can_read_admin_audit === true,
+        allowed_ips_text: (editingClient.allowed_ips || []).join('\n'),
         provider_permission: editingClient.provider_permission || 'write',
         user_scope: editingClient.user_scope || 'none',
         status: editingClient.status || 'active',
@@ -3710,6 +3718,8 @@ function AdminApiClientDialog({ open, onClose, providers, editingClient, onSaved
       allowed_provider_ids: form.provider_scope === 'all' ? [] : form.allowed_provider_ids,
       can_create_providers: form.provider_scope === 'all' ? true : !!form.can_create_providers,
       can_mint_tokens: form.can_mint_tokens === true,
+      can_read_admin_audit: form.can_read_admin_audit === true,
+      allowed_ips: form.allowed_ips_text.split(/[\s,]+/).map(s => s.trim()).filter(Boolean),
       provider_permission: form.provider_permission,
       user_scope: form.user_scope,
       status: form.status,
@@ -3826,6 +3836,28 @@ function AdminApiClientDialog({ open, onClose, providers, editingClient, onSaved
             <Typography variant="caption" color="text.secondary" sx={{ display: 'block', ml: 4 }}>
               API clients created before this capability existed do not have it: they cannot mint tokens until an administrator ticks this box.
             </Typography>
+          </Grid>
+
+          <Grid item xs={12}>
+            <FormControlLabel
+              control={<Checkbox size="small" checked={form.can_read_admin_audit === true} onChange={e => setForm({ ...form, can_read_admin_audit: e.target.checked })} />}
+              label="Can read the administrator audit log: GET /api/admin-audit-logs (for example to collect it into a SIEM)"
+            />
+            <Typography variant="caption" color="text.secondary" sx={{ display: 'block', ml: 4 }}>
+              The log covers all of your administrative activity: console sign-ins, every API client's actions, source addresses and user agents. Secrets are never recorded.
+            </Typography>
+          </Grid>
+
+          <Grid item xs={12}>
+            <TextField
+              fullWidth multiline minRows={2} maxRows={8}
+              label="Allowed IP addresses (optional)"
+              placeholder={'203.0.113.0/24\n2001:db8::/48'}
+              value={form.allowed_ips_text}
+              onChange={e => setForm({ ...form, allowed_ips_text: e.target.value })}
+              inputProps={{ className: 'mono', spellCheck: false }}
+              helperText="One IPv4 or IPv6 address or CIDR block per line, at most 50. Empty allows any address. A request with this client's credentials from another address is refused like an invalid credential and recorded in the audit log."
+            />
           </Grid>
 
           <Grid item xs={12} md={editingClient ? 6 : 12}>
@@ -4003,6 +4035,12 @@ function DeveloperApiPanel({ me, providers, onOpenJwt, onNotify }) {
                       {c.can_mint_tokens === true && (
                         <Chip size="small" color="warning" variant="outlined" label="Can Mint Tokens" />
                       )}
+                      {c.can_read_admin_audit === true && (
+                        <Chip size="small" variant="outlined" label="Reads Audit Log" />
+                      )}
+                      {(c.allowed_ips || []).length > 0 && (
+                        <Chip size="small" color="info" variant="outlined" label="IP-Restricted" />
+                      )}
                     </Box>
 
                     {c.description && (
@@ -4030,6 +4068,17 @@ function DeveloperApiPanel({ me, providers, onOpenJwt, onNotify }) {
                         </>
                       )}
                     </Box>
+
+                    {(c.allowed_ips || []).length > 0 && (
+                      <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75, flexWrap: 'wrap', mt: 1 }}>
+                        <Typography variant="caption" color="text.secondary" sx={{ fontWeight: 700 }}>
+                          ALLOWED IPS:
+                        </Typography>
+                        {c.allowed_ips.map(ip => (
+                          <Chip key={ip} size="small" variant="outlined" className="mono" label={ip} sx={{ height: 22, fontSize: 11.5 }} />
+                        ))}
+                      </Box>
+                    )}
 
                     <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mt: 1 }}>
                       Created {relativeTime(c.created_at)}
@@ -4610,6 +4659,8 @@ const BLOCKED_REASON_META = {
   unknown_address: { label: 'Unknown address', color: 'warning' },
   config_error: { label: 'Configuration error', color: 'error' },
   check_failed: { label: 'Check failed', color: 'error' },
+  console_not_listed: { label: 'Console: not in console allowlist', color: 'error' },
+  console_config_error: { label: 'Console: allowlist configuration error', color: 'error' },
 };
 
 const BLOCKED_PAGE_SIZE = 100;
@@ -4875,6 +4926,8 @@ function BlockedStatusCard({ status }) {
         </Box>
       )}
 
+      <BlockedConsoleSection consoleStatus={blockedObject(status.console)} headingSx={headingSx} />
+
       <Typography variant="body2" color="text.secondary" sx={{ mt: 2 }}>
         <strong>Log</strong>
         {log.file_name ? <> (<span className="mono">{blockedText(log.file_name)}</span>)</> : null}
@@ -4888,6 +4941,65 @@ function BlockedStatusCard({ status }) {
         Ranges are set in config.php (ip_allowlist) or the OIDC_IP_ALLOWLIST environment variable; this page cannot change them.
       </Typography>
     </Paper>
+  );
+}
+
+// The console allowlist (console_ip_allowlist): its state, ranges and problems. It limits only
+// the console page, sign-in and console-session calls; read-only like the rest of the card.
+function BlockedConsoleSection({ consoleStatus, headingSx }) {
+  const c = consoleStatus;
+  if (!Object.keys(c).length) return null;
+  const ranges = blockedList(c.ranges);
+  const problems = blockedList(c.problems);
+  const warnings = blockedList(c.warnings);
+  const viewer = blockedObject(c.viewer);
+  const matched = blockedObject(viewer.matched);
+  let chip = { label: 'Off', color: 'default' };
+  if (c.state === 'active') chip = { label: 'Enforcing', color: 'success' };
+  else if (c.state === 'deny_all') chip = { label: 'Refusing every address', color: 'error' };
+  const source = c.source === 'env' ? 'the OIDC_CONSOLE_IP_ALLOWLIST environment variable' : (c.source === 'config' ? 'console_ip_allowlist in config.php' : '');
+  return (
+    <Box sx={{ mt: 2.5 }}>
+      <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap', mb: 0.5 }}>
+        <Typography variant="caption" color="text.secondary" sx={{ ...headingSx, mb: 0 }}>Console allowlist</Typography>
+        <Chip size="small" color={chip.color} label={chip.label} sx={{ fontWeight: 700, height: 22 }} />
+      </Box>
+      <Typography variant="body2" color="text.secondary">
+        {c.state === 'disabled'
+          ? 'The console is served wherever the IP allowlist above allows. Set console_ip_allowlist in config.php to limit the console page, sign-in and console sessions to some addresses; Admin API clients are not affected.'
+          : 'Only these addresses get the console page, sign-in and console sessions; others get the same empty 404 (logged as "Console: not in console allowlist"), also for API calls without Admin API client credentials. Requests with Admin API client credentials are not affected.'}
+      </Typography>
+      {warnings.map((w, i) => {
+        const item = blockedObject(w);
+        return (
+          <Alert key={i} severity={blockedSeverity(item.level)} sx={{ mt: 1 }}>
+            {blockedText(item.message) || blockedText(item.code)}
+          </Alert>
+        );
+      })}
+      {viewer.decision === 'allowed' && (
+        <Typography variant="body2" sx={{ color: 'success.main', fontWeight: 600, mt: 0.25 }}>
+          You are allowed by {blockedText(matched.cidr)}{blockedText(matched.label) ? ' (' + blockedText(matched.label) + ')' : ''}
+        </Typography>
+      )}
+      {ranges.length > 0 && (
+        <Box sx={{ display: 'flex', gap: 0.75, flexWrap: 'wrap', mt: 0.75 }}>
+          {ranges.map((r, i) => {
+            const range = blockedObject(r);
+            const label = blockedText(range.label);
+            return <Chip key={i} size="small" variant="outlined" className="mono" label={blockedText(range.cidr) + (label ? ' · ' + label : '')} sx={{ height: 22, fontSize: 11.5 }} />;
+          })}
+        </Box>
+      )}
+      {problems.length > 0 && (
+        <Box component="ul" sx={{ m: 0, mt: 0.75, pl: 2.5 }}>
+          {problems.map((p, i) => <Typography key={i} component="li" variant="body2" color="error.main">{blockedText(p)}</Typography>)}
+        </Box>
+      )}
+      {source && (
+        <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mt: 0.5 }}>Source: {source}.</Typography>
+      )}
+    </Box>
   );
 }
 
